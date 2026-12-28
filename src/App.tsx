@@ -10,8 +10,10 @@ import {
   Columns, Rows, ArrowRightFromLine, ArrowDownFromLine, Delete,
   AlignLeft, AlignCenter, AlignRight, Type as FontIcon, ChevronDown,
   ArrowUpNarrowWide, CaseUpper, CaseLower, CaseSensitive, Bot, FilePlus, X,
-  PenTool, Undo2, RefreshCw, ZoomIn, ZoomOut
+  PenTool, Undo2, RefreshCw, ZoomIn, ZoomOut, Layers, SlidersHorizontal,
+  PenLine, Eye, Maximize2
 } from 'lucide-react';
+import { MergePdfPanel } from './components/MergePdfPanel';
 
 // ============================================================================
 // CONFIGURATION
@@ -22,7 +24,9 @@ const A4_HEIGHT = 842;
 const CANVAS_WIDTH = A4_WIDTH * SCALE;
 const CANVAS_HEIGHT = A4_HEIGHT * SCALE;
 const MARGIN_X = 35 * SCALE;
-const MARGIN_Y = 60 * SCALE;
+const MARGIN_Y = 50 * SCALE;
+const BOTTOM_MARGIN = 34 * SCALE;
+const AUTOSAVE_KEY = 'lazyscript_autosave_html_v1';
 
 // ============================================================================
 // CONTENT TEMPLATES
@@ -74,7 +78,9 @@ const App: React.FC = () => {
   const [paperType, setPaperType] = useState<PaperType>('lined');
   const [activeFontIndex, setActiveFontIndex] = useState(0);
   const [isDarkMode, setIsDarkMode] = useState(false);
-  const [mobilePanel, setMobilePanel] = useState<'write' | 'preview'>('write');
+  const [mobilePanel, setMobilePanel] = useState<'write' | 'preview' | 'merge'>('write');
+  const [appView, setAppView] = useState<'studio' | 'merge'>('studio');
+  const [toolbarTray, setToolbarTray] = useState<'none' | 'style' | 'table'>('style');
   const [imageFloat, setImageFloat] = useState<'none' | 'left' | 'right'>('none');
   const [isProcessing, setIsProcessing] = useState(false);
   const [selectedImage, setSelectedImage] = useState<HTMLImageElement | null>(null);
@@ -143,9 +149,14 @@ const App: React.FC = () => {
       const text = await navigator.clipboard.readText();
       if (text.includes('<') && text.includes('>')) {
         if (editorRef.current) {
+          // Ensure literal <header.h> inside <pre> tags stay escaped before sanitizing
+          const safePre = text.replace(/(<pre[^>]*>)([\s\S]*?)(<\/pre>)/gi, (_m, open, body, close) => {
+            const escaped = body.replace(/&(?!amp;|lt;|gt;|quot;|#\d+;)/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            return `${open}${escaped}${close}`;
+          });
           editorRef.current.focus();
-          document.execCommand('insertHTML', false, DOMPurify.sanitize(text));
-          triggerParse();
+          document.execCommand('insertHTML', false, DOMPurify.sanitize(safePre));
+          triggerParse(true);
           showToast("AI Code pasted!", "success");
         }
       } else {
@@ -603,12 +614,17 @@ const App: React.FC = () => {
               maxRowHeight = cellHeight;
             }
 
+            const cellColor = el.style.color || el.getAttribute('color') || (el.closest('tr')?.style.color) || '#000000';
+            const fw = el.style.fontWeight;
+            const cellBold = el.tagName === 'TH' || fw === 'bold' || fw === '700' || fw === '800' || parseInt(fw) > 600;
+            const rawCellAlign = (el.style.textAlign || el.getAttribute('align') || '').toLowerCase();
+            const cellAlign: AlignType = rawCellAlign === 'center' ? 'center' : rawCellAlign === 'right' ? 'right' : 'left';
             rowData.push({
               text: text,
-              color: '#000000',
-              isBold: el.tagName === 'TH',
-              isUnderline: false,
-              align: 'left',
+              color: cellColor,
+              isBold: cellBold,
+              isUnderline: el.style.textDecoration === 'underline',
+              align: cellAlign,
               rowSpan: el.rowSpan || 1,
               colSpan: el.colSpan || 1
             });
@@ -669,9 +685,9 @@ const App: React.FC = () => {
           });
           return;
         }
-        if (tagName === 'BR' && !node.nextSibling && !node.previousSibling) return;
+        // Keep <br> inside empty <p><br></p> or <div><br></div> so intentional blank lines appear in preview
 
-        const isBlock = ['DIV', 'P', 'BR', 'LI', 'H1', 'H2', 'TR', 'PRE'].includes(tagName);
+        const isBlock = ['DIV', 'P', 'BR', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'PRE'].includes(tagName);
         let newListContext = listContext;
         if (tagName === 'UL') newListContext = { type: 'ul', index: 0 };
         if (tagName === 'OL') newListContext = { type: 'ol', index: 1 };
@@ -682,7 +698,7 @@ const App: React.FC = () => {
           newListContext = { type: 'pre', index: 0, isCodeBlock: true, borderColor };
         }
 
-        let newColor = el.style.color || el.getAttribute('color') || style.color;
+        const newColor = el.style.color || el.getAttribute('color') || style.color;
         
         const fontWeight = el.style.fontWeight;
         const isStyleBold = fontWeight === 'bold' || fontWeight === '700' || fontWeight === '800' || parseInt(fontWeight) > 600;
@@ -720,7 +736,14 @@ const App: React.FC = () => {
                   }
                 });
               } else {
-                segments.push({ type: 'text', text, color: newColor, isBold: newBold, isUnderline: newUnderline, align });
+                // Collapse HTML source newlines/tabs outside <pre> so they don't create phantom blank lines
+                const normalized = text.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
+                const isWhitespaceOnly = normalized.trim().length === 0;
+                const prevSeg = segments[segments.length - 1];
+                const afterBreakOrStart = !prevSeg || prevSeg.text === '\n' || prevSeg.type === 'table' || prevSeg.type === 'image';
+                if (!isWhitespaceOnly || !afterBreakOrStart) {
+                  segments.push({ type: 'text', text: isWhitespaceOnly ? ' ' : normalized.replace(/^ /, afterBreakOrStart ? '' : ' '), color: newColor, isBold: newBold, isUnderline: newUnderline, align });
+                }
               }
             }
           } else {
@@ -729,15 +752,20 @@ const App: React.FC = () => {
         });
 
         if (isBlock && tagName !== 'BR') {
+          while (segments.length > 0 && segments[segments.length - 1].type === 'text' && segments[segments.length - 1].text === ' ') {
+            segments.pop();
+          }
           const lastSeg = segments[segments.length - 1];
           if (lastSeg && lastSeg.text !== '\n') segments.push({ type: 'text', text: '\n' });
         }
         if (tagName === 'BR') {
-          segments.push({ type: 'text', text: '\n', isCodeLine: listContext?.isCodeBlock, codeBorderColor: listContext?.borderColor });
+          segments.push({ type: 'text', text: '\n', isCodeLine: listContext?.isCodeBlock, codeBorderColor: listContext?.borderColor, isExplicitBreak: true });
         }
       } else if (node.nodeType === Node.TEXT_NODE) {
-        const text = node.textContent || "";
-        if (text) segments.push({ type: 'text', text, color: style.color, isBold: style.isBold, isUnderline: style.isUnderline });
+        const text = (node.textContent || "").replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
+        if (text.trim().length > 0) {
+          segments.push({ type: 'text', text, color: style.color, isBold: style.isBold, isUnderline: style.isUnderline });
+        }
       }
     };
 
@@ -751,7 +779,7 @@ const App: React.FC = () => {
     let floatingImage: { side: 'left' | 'right'; width: number; bottom: number } | null = null;
 
     const checkPageBreak = (neededHeight: number) => {
-      if (currentY + neededHeight > CANVAS_HEIGHT - MARGIN_Y) {
+      if (currentY + neededHeight > CANVAS_HEIGHT - BOTTOM_MARGIN) {
         finalPages.push({ lines: currentLines });
         currentLines = [];
         currentY = MARGIN_Y;
@@ -779,7 +807,11 @@ const App: React.FC = () => {
 
     segments.forEach(seg => {
       if (seg.text === '\n') {
-        flushLine(true);
+        if (currentLine.length > 0) {
+          flushLine(false);
+        } else if (seg.isExplicitBreak || seg.isCodeLine) {
+          flushLine(true);
+        }
         return;
       }
       if (seg.type === 'table' || seg.type === 'image') {
@@ -811,9 +843,11 @@ const App: React.FC = () => {
           ctx.font = effectiveFont;
           const wordWidth = measureTextWithSpacing(word, ctx.font, spacingFactor);
           const lineRight = floatingImage && currentY < floatingImage.bottom && floatingImage.side === 'right' ? CANVAS_WIDTH - MARGIN_X - floatingImage.width - 14 * SCALE : CANVAS_WIDTH - MARGIN_X;
-          if (currentX + wordWidth > lineRight) {
+          if (word.trim() === '' && currentLine.length === 0) return;
+          if (currentX + wordWidth > lineRight && word.trim() !== '') {
             flushLine();
           }
+          if (word.trim() === '' && currentLine.length === 0) return;
           currentLine.push({ ...seg, text: word, width: wordWidth, offsetX: floatingImage && currentY < floatingImage.bottom && floatingImage.side === 'left' ? floatingImage.width + 14 * SCALE : 0 });
           currentX += wordWidth;
         });
@@ -833,6 +867,13 @@ const App: React.FC = () => {
       return;
     }
     lastContentRef.current = currentContent;
+    try {
+      if (currentContent.trim().length > 0) {
+        localStorage.setItem(AUTOSAVE_KEY, currentContent);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
 
     setIsProcessing(true);
     if (parseTimeoutRef.current) window.clearTimeout(parseTimeoutRef.current);
@@ -920,18 +961,17 @@ const App: React.FC = () => {
       let cursorY = MARGIN_Y;
 
       pageData.lines.forEach(line => {
-        let cursorX = MARGIN_X + (line.find(seg => seg.type === 'text')?.offsetX || 0);
+        const lineDrift = humanizeFactor > 0 ? (rng() - 0.5) * (humanizeFactor * 2.2 * SCALE) : 0;
+        const driftClamped = Math.max(-10 * SCALE, Math.min(12 * SCALE, lineDrift));
+        let cursorX = MARGIN_X + driftClamped + (line.find(seg => seg.type === 'text')?.offsetX || 0);
         let maxLineHeight = CURRENT_LINE_HEIGHT;
         let isCodeBlockLine = false;
         let dominantAlign: AlignType = 'left';
         let lineTextWidth = 0;
-        let currentCodeBorderColor = '#000'; // Default fallback
 
         line.forEach(seg => {
           if (seg.isCodeLine) {
             isCodeBlockLine = true;
-            // Dynamically assign the captured color
-            if (seg.codeBorderColor) currentCodeBorderColor = seg.codeBorderColor;
           }
           if (seg.type === 'text' && seg.width) {
             lineTextWidth += seg.width;
@@ -940,16 +980,7 @@ const App: React.FC = () => {
         });
 
         if (isCodeBlockLine) {
-          // If the border color isn't completely transparent, draw the line
-          if (currentCodeBorderColor !== 'transparent' && currentCodeBorderColor !== 'rgba(0, 0, 0, 0)') {
-            ctx.beginPath();
-            ctx.strokeStyle = currentCodeBorderColor;
-            ctx.lineWidth = 3 * SCALE;
-            ctx.moveTo(MARGIN_X, cursorY);
-            ctx.lineTo(MARGIN_X, cursorY + CURRENT_LINE_HEIGHT);
-            ctx.stroke();
-          }
-          // We always apply the 15px indentation regardless of line visibility
+          // Subtle indent for code blocks without a stiff vertical left border line
           cursorX += 15 * SCALE;
         }
 
@@ -1008,7 +1039,7 @@ const App: React.FC = () => {
 
                   const words = cell.text.split(' ');
                   let textX = tableX + (10 * SCALE);
-                  let textY = tableY + (CURRENT_LINE_HEIGHT * 0.6);
+                  let textY = tableY + (CURRENT_LINE_HEIGHT * 0.78);
 
                   let totalTextWidth = 0;
                   for (const word of words) {
@@ -1027,7 +1058,7 @@ const App: React.FC = () => {
 
                     for (const char of word) {
                       const charWidth = ctx.measureText(char).width;
-                      const isGreekGlyph = /[\u0370-\u03FF\u1F00-\u1FFF]/u.test(char);
+                      const isGreekGlyph = /[\u0370-\u03FF\u1F00-\u1FFF\u2070-\u209F\u2190-\u22FF]/u.test(char);
                       const glyphHumanize = humanizeFactor * (isGreekGlyph ? 1.35 : 1);
                       const sizeVar = 1 + (rng() - 0.5) * (glyphHumanize * 0.08);
                       const rY = (rng() - 0.5) * (skewFactor * SCALE * (isGreekGlyph ? 1.9 : 1.5));
@@ -1050,7 +1081,7 @@ const App: React.FC = () => {
               });
               tableY += rowHeight;
             });
-            if (tableFloat === 'none') maxLineHeight = (tableY - cursorY) + 20;
+            if (tableFloat === 'none') maxLineHeight = (tableY - cursorY) + (18 * SCALE);
           } else if (seg.type === 'text' && seg.text) {
             ctx.font = `${seg.isBold ? 'bold' : 'normal'} ${CURRENT_FONT_SIZE}px ${CURRENT_FONT.family}`;
             ctx.fillStyle = seg.color || '#000';
@@ -1059,7 +1090,7 @@ const App: React.FC = () => {
               const char = seg.text[i];
               const charWidth = ctx.measureText(char).width;
 
-              const isGreekGlyph = /[\u0370-\u03FF\u1F00-\u1FFF]/u.test(char);
+              const isGreekGlyph = /[\u0370-\u03FF\u1F00-\u1FFF\u2070-\u209F\u2190-\u22FF]/u.test(char);
               const glyphHumanize = humanizeFactor * (isGreekGlyph ? 1.35 : 1);
               const sizeVar = 1 + (rng() - 0.5) * (glyphHumanize * 0.1);
               const rY = (rng() - 0.5) * (skewFactor * SCALE * (isGreekGlyph ? 1.9 : 1.5));
@@ -1068,6 +1099,9 @@ const App: React.FC = () => {
               const yVar = (rng() - 0.5) * (glyphHumanize * (isGreekGlyph ? 0.8 : 0.5));
 
               ctx.save();
+              if (isGreekGlyph) {
+                ctx.font = `${seg.isBold ? 'bold' : 'normal'} ${CURRENT_FONT_SIZE * 1.02}px 'Kalam', 'Patrick Hand', 'Architects Daughter', ${CURRENT_FONT.family}`;
+              }
               ctx.translate(cursorX + charWidth / 2 + xVar, cursorY + rY + yVar);
               ctx.scale(sizeVar, sizeVar);
               ctx.rotate(rRot);
@@ -1211,6 +1245,35 @@ const App: React.FC = () => {
     }, 100);
   }, [pages, scanEffect, showToast]);
 
+  const getCurrentAnswersPdfBlob = useCallback(async (): Promise<Blob | null> => {
+    if (pages.length === 0) return null;
+    const doc = new jsPDF('p', 'pt', [A4_WIDTH, A4_HEIGHT]);
+    let added = 0;
+    pages.forEach((_, i) => {
+      const canvas = canvasRefs.current[i];
+      if (!canvas) return;
+      if (added > 0) doc.addPage();
+      if (scanEffect) {
+        const imgData = processScanEffect(canvas);
+        doc.addImage(imgData, 'JPEG', -5, 0, A4_WIDTH + 10, A4_HEIGHT, undefined, 'FAST', 0.5);
+      } else {
+        const imgData = canvas.toDataURL('image/jpeg', 0.8);
+        doc.addImage(imgData, 'JPEG', 0, 0, A4_WIDTH, A4_HEIGHT);
+      }
+      added++;
+    });
+    if (added === 0) return null;
+    return doc.output('blob');
+  }, [pages, scanEffect]);
+
+  const fitPreviewZoom = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const availableW = Math.max(220, el.clientWidth - 48);
+    const ideal = Math.min(0.85, Math.max(0.24, availableW / CANVAS_WIDTH));
+    setZoom(Math.round(ideal * 100) / 100);
+  }, []);
+
   // ==========================================================================
   // INITIALIZATION
   // ==========================================================================
@@ -1218,14 +1281,16 @@ const App: React.FC = () => {
     if (isInitializedRef.current) return;
     isInitializedRef.current = true;
 
-    const link = document.createElement('link');
-    link.rel = 'icon';
-    link.href = 'https://upload.wikimedia.org/wikipedia/en/b/bd/Shin_chan_Source.png';
-    document.head.appendChild(link);
+    // Keep local favicon from index.html
 
     setTimeout(() => {
       if (editorRef.current && editorRef.current.innerHTML.trim() === '') {
-        editorRef.current.innerHTML = DEFAULT_CONTENT;
+        try {
+          const autosaved = localStorage.getItem(AUTOSAVE_KEY);
+          editorRef.current.innerHTML = autosaved && autosaved.trim() ? DOMPurify.sanitize(autosaved) : DEFAULT_CONTENT;
+        } catch {
+          editorRef.current.innerHTML = DEFAULT_CONTENT;
+        }
         triggerParse(true);
       }
     }, 100);
@@ -1251,6 +1316,31 @@ const App: React.FC = () => {
       clearTimeout(debounceTimer);
     };
   }, []); 
+
+  // Warn before accidental browser reload / close so work is never lost unexpectedly
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasContent = (editorRef.current?.innerText || '').trim().length > 0;
+      const hasDrawings = Object.values(drawings).some(arr => arr.length > 0);
+      if (hasContent || hasDrawings) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [drawings]);
+
+  // Auto-fit preview zoom when viewport changes
+  useEffect(() => {
+    const timer = window.setTimeout(() => fitPreviewZoom(), 120);
+    const onResize = () => fitPreviewZoom();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [fitPreviewZoom, appView, mobilePanel]);
 
   // ==========================================================================
   // STYLES
@@ -1284,262 +1374,403 @@ const App: React.FC = () => {
   // ==========================================================================
   // RENDER
   // ==========================================================================
+  const isMergeVisible = appView === 'merge' || mobilePanel === 'merge';
+  const showEditorPane = !isMergeVisible && (mobilePanel === 'write');
+  const showPreviewPane = !isMergeVisible && (mobilePanel === 'preview');
+
   return (
-    <div className={`min-h-screen flex flex-col items-center font-sans transition-colors duration-300 ${isDarkMode ? 'bg-slate-900 text-slate-100' : 'bg-neutral-100 text-slate-800'}`}>
+    <div className={`h-[100dvh] w-full flex flex-col overflow-hidden font-sans transition-colors duration-200 ${isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-slate-100 text-slate-800'}`}>
       <style>{sliderStyle}</style>
       <style>
         {`@import url('https://fonts.googleapis.com/css2?family=Allura&family=Caveat:wght@400;700&family=Cedarville+Cursive&family=Dancing+Script:wght@400;700&family=Homemade+Apple&family=Indie+Flower&family=Just+Another+Hand&family=Shadows+Into+Light&display=swap');`}
       </style>
 
       {/* TOAST NOTIFICATIONS */}
-      <div className="fixed top-6 left-1/2 transform -translate-x-1/2 z-[100] flex flex-col gap-2 pointer-events-none">
+      <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[300] flex flex-col gap-2 pointer-events-none px-4 w-full max-w-sm items-center">
         {toasts.map(toast => (
-          <div key={toast.id} className={`pointer-events-auto px-4 py-3 rounded-lg shadow-lg text-white text-sm font-medium flex items-center gap-2 animate-[slideUp_0.3s_ease-out] ${toast.type === 'error' ? 'bg-red-500' : toast.type === 'success' ? 'bg-green-500' : 'bg-slate-800'}`}>
+          <div key={toast.id} className={`pointer-events-auto px-4 py-2.5 rounded-xl shadow-xl text-white text-xs sm:text-sm font-medium flex items-center gap-2 ${toast.type === 'error' ? 'bg-red-600' : toast.type === 'success' ? 'bg-emerald-600' : 'bg-slate-800 border border-slate-700'}`}>
             {toast.type === 'success' && <span>✓</span>}
             {toast.type === 'error' && <span>✕</span>}
-            {toast.message}
-            <button onClick={() => removeToast(toast.id)} className="ml-2 opacity-50 hover:opacity-100"><X size={14} /></button>
+            <span>{toast.message}</span>
+            <button onClick={() => removeToast(toast.id)} className="ml-1 opacity-60 hover:opacity-100"><X size={14} /></button>
           </div>
         ))}
       </div>
 
       {/* IMAGE MODAL */}
       {isImageModalOpen && (
-        <div className="fixed inset-0 bg-black/50 z-[200] flex items-center justify-center p-4" onClick={() => setIsImageModalOpen(false)}>
-          <div className={`rounded-xl p-6 max-w-md w-full ${isDarkMode ? 'bg-slate-800' : 'bg-white'}`} onClick={e => e.stopPropagation()}>
-            <h3 className="text-lg font-bold mb-4 flex items-center gap-2"><ImageIcon size={20} /> Insert Image</h3>
-            <p className="text-sm opacity-70 mb-4">Select aspect ratio for your image:</p>
-            <div className="grid grid-cols-2 gap-2 mb-6">
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[250] flex items-center justify-center p-4" onClick={() => setIsImageModalOpen(false)}>
+          <div className={`rounded-2xl p-5 sm:p-6 max-w-md w-full shadow-2xl border ${isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`} onClick={e => e.stopPropagation()}>
+            <h3 className="text-lg font-bold mb-1 flex items-center gap-2"><ImageIcon size={20} className="text-blue-500" /> Insert Image</h3>
+            <p className={`text-xs sm:text-sm mb-4 ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Select aspect ratio and text wrapping:</p>
+            <div className="grid grid-cols-2 gap-2 mb-5">
               {ASPECT_RATIOS.map((ratio, idx) => (
                 <button
                   key={idx}
                   onClick={() => setSelectedAspectRatio(ratio)}
-                  className={`p-3 rounded-lg border text-sm transition-all ${selectedAspectRatio.label === ratio.label
-                    ? 'border-blue-500 bg-blue-50 text-blue-700'
+                  className={`p-3 rounded-xl border text-left text-sm transition-all ${selectedAspectRatio.label === ratio.label
+                    ? (isDarkMode ? 'border-blue-500 bg-blue-500/20 text-blue-300' : 'border-blue-500 bg-blue-50 text-blue-700')
                     : (isDarkMode ? 'border-slate-600 hover:bg-slate-700' : 'border-slate-200 hover:bg-slate-50')
                     }`}
                 >
-                  <div className="font-medium">{ratio.label}</div>
-                  <div className="text-xs opacity-60">{ratio.w}×{ratio.h}px</div>
+                  <div className="font-medium text-xs sm:text-sm">{ratio.label}</div>
+                  <div className="text-[11px] opacity-60">{ratio.w}×{ratio.h}px</div>
                 </button>
               ))}
             </div>
             <div className="mb-5">
-              <label className="block text-xs font-semibold uppercase tracking-wide opacity-70 mb-2">Text wrapping</label>
+              <label className={`block text-[11px] font-semibold uppercase tracking-wide mb-2 ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Text wrapping</label>
               <div className="grid grid-cols-3 gap-2">
                 {([['none', 'Above / below'], ['left', 'Wrap right'], ['right', 'Wrap left']] as const).map(([value, label]) => (
-                  <button key={value} onClick={() => setImageFloat(value)} className={`rounded-lg border px-2 py-2 text-xs ${imageFloat === value ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-200'}`}>{label}</button>
+                  <button
+                    key={value}
+                    onClick={() => setImageFloat(value)}
+                    className={`rounded-lg border px-2 py-2 text-xs font-medium transition-colors ${imageFloat === value
+                      ? (isDarkMode ? 'border-blue-500 bg-blue-500/20 text-blue-300' : 'border-blue-500 bg-blue-50 text-blue-700')
+                      : (isDarkMode ? 'border-slate-600 hover:bg-slate-700' : 'border-slate-200 hover:bg-slate-50')
+                    }`}
+                  >
+                    {label}
+                  </button>
                 ))}
               </div>
             </div>
             <div className="flex gap-2">
-              <button onClick={() => setIsImageModalOpen(false)} className={`flex-1 py-2 rounded-lg border ${isDarkMode ? 'border-slate-600 hover:bg-slate-700' : 'border-slate-200 hover:bg-slate-50'}`}>Cancel</button>
-              <button onClick={insertImageWithRatio} className="flex-1 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700">Insert</button>
+              <button onClick={() => setIsImageModalOpen(false)} className={`flex-1 py-2.5 rounded-xl border text-sm font-medium ${isDarkMode ? 'border-slate-600 hover:bg-slate-700' : 'border-slate-200 hover:bg-slate-50'}`}>Cancel</button>
+              <button onClick={insertImageWithRatio} className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 text-sm font-semibold">Insert</button>
             </div>
           </div>
         </div>
       )}
 
-      {/* HEADER */}
-      <header className={`fixed top-0 left-0 right-0 z-50 px-3 sm:px-6 py-4 transition-colors duration-300 ${isDarkMode ? 'bg-slate-900/90 border-slate-700' : 'bg-white/90 border-slate-200'} border-b backdrop-blur-md flex justify-between items-center shadow-sm`}>
-        <div className="max-w-6xl w-full mx-auto flex justify-between items-center">
-          <h1 className="text-lg sm:text-2xl font-bold flex items-center gap-2">
-            <span className="text-blue-600 text-2xl sm:text-3xl">✍</span>
-            <span>LazyScript</span>
-            <span className="text-xs px-2 py-1 rounded bg-purple-100 text-purple-800 hidden sm:inline">v19.0.1</span>
-            {isProcessing && <span className="text-xs text-blue-500 animate-pulse ml-2 hidden sm:inline">Processing...</span>}
-          </h1>
-          <div className="flex gap-2">
-            <button onClick={() => setIsDarkMode(!isDarkMode)} className="p-2 rounded-full transition-colors bg-slate-100 hover:bg-slate-200 text-slate-600">
-              {isDarkMode ? <Sun size={18} className="text-yellow-500" /> : <Moon size={18} />}
+      {/* STICKY HEADER */}
+      <header className={`shrink-0 z-50 px-3 sm:px-5 py-2.5 border-b backdrop-blur-md transition-colors ${isDarkMode ? 'bg-slate-900/95 border-slate-800' : 'bg-white/95 border-slate-200'} shadow-sm`}>
+        <div className="max-w-[1440px] w-full mx-auto flex items-center justify-between gap-2">
+          {/* Brand */}
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-blue-600 text-xl sm:text-2xl leading-none">✍</span>
+            <h1 className="text-base sm:text-xl font-bold tracking-tight truncate">LazyScript</h1>
+            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full hidden sm:inline ${isDarkMode ? 'bg-indigo-500/20 text-indigo-300' : 'bg-indigo-50 text-indigo-700'}`}>IGNOU Edition</span>
+            {isProcessing && <span className="text-xs text-blue-500 animate-pulse hidden md:inline">Updating...</span>}
+          </div>
+
+          {/* Desktop Mode Switcher */}
+          <div className={`hidden lg:flex items-center p-1 rounded-xl border ${isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-100 border-slate-200'}`}>
+            <button
+              type="button"
+              onClick={() => { setAppView('studio'); setMobilePanel('write'); }}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${appView === 'studio' ? 'bg-blue-600 text-white shadow-sm' : (isDarkMode ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-900')}`}
+            >
+              <PenLine size={14} /> Write &amp; Preview
             </button>
-            <div className="w-px h-8 bg-slate-300 mx-1 opacity-50 hidden sm:block"></div>
-            <div className="flex gap-1 sm:gap-2">
-              <button onClick={() => fileInputRef.current?.click()} className={`px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2 transition-colors ${isDarkMode ? 'bg-slate-800 hover:bg-slate-700 border-slate-700' : 'bg-white hover:bg-slate-50 border border-slate-200'}`}>
-                <FileUp size={16} /> <span className="hidden sm:inline">Import</span>
-              </button>
-              
-              <input type="file" ref={fileInputRef} onChange={loadProject} accept=".lazy,.json,.azm" className="hidden" />
-              <input type="file" ref={imageInputRef} onChange={handleImageFileSelect} accept="image/*" className="hidden" />
-              
-              <button onClick={saveProject} className={`px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2 transition-colors ${isDarkMode ? 'bg-slate-800 hover:bg-slate-700 border-slate-700' : 'bg-white hover:bg-slate-50 border border-slate-200'}`}>
-                <Save size={16} /> <span className="hidden sm:inline">Save</span>
-              </button>
-              <button onClick={downloadPDF} className="bg-blue-600 hover:bg-blue-700 text-white px-3 sm:px-5 py-2 rounded-lg shadow-md text-sm font-medium flex gap-2 items-center transition-transform hover:scale-105">
-                <Download size={16} /> <span className="hidden sm:inline">PDF</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => { setAppView('merge'); setMobilePanel('merge'); }}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${appView === 'merge' ? 'bg-blue-600 text-white shadow-sm' : (isDarkMode ? 'text-slate-300 hover:text-white' : 'text-slate-600 hover:text-slate-900')}`}
+            >
+              <Layers size={14} /> Merge PDF (IGNOU)
+            </button>
+          </div>
+
+          {/* Actions */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              onClick={() => setIsDarkMode(!isDarkMode)}
+              className={`p-2 rounded-lg border transition-colors ${isDarkMode ? 'bg-slate-800 border-slate-700 text-amber-400 hover:bg-slate-700' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'}`}
+              title={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-label="Toggle dark mode"
+            >
+              {isDarkMode ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+            <button onClick={() => fileInputRef.current?.click()} className={`px-2.5 py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-1.5 border transition-colors ${isDarkMode ? 'bg-slate-800 hover:bg-slate-700 border-slate-700' : 'bg-white hover:bg-slate-50 border-slate-200'}`} title="Import .lazy project">
+              <FileUp size={15} /> <span className="hidden sm:inline">Import</span>
+            </button>
+            <input type="file" ref={fileInputRef} onChange={loadProject} accept=".lazy,.json,.azm" className="hidden" />
+            <input type="file" ref={imageInputRef} onChange={handleImageFileSelect} accept="image/*" className="hidden" />
+            <button onClick={saveProject} className={`px-2.5 py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-1.5 border transition-colors ${isDarkMode ? 'bg-slate-800 hover:bg-slate-700 border-slate-700' : 'bg-white hover:bg-slate-50 border-slate-200'}`} title="Save .lazy project">
+              <Save size={15} /> <span className="hidden sm:inline">Save</span>
+            </button>
+            <button onClick={downloadPDF} className="bg-blue-600 hover:bg-blue-700 text-white px-3 sm:px-4 py-2 rounded-lg shadow-sm text-xs sm:text-sm font-semibold flex gap-1.5 items-center transition-colors" title="Download Handwritten PDF">
+              <Download size={15} /> <span className="hidden sm:inline">PDF</span>
+            </button>
           </div>
         </div>
       </header>
 
-      {/* MAIN CONTENT */}
-      <div className="w-full max-w-6xl flex flex-col lg:flex-row gap-4 lg:gap-8 pb-8 pt-28 px-4 lg:h-[calc(100vh-120px)]">
-        <div className="flex lg:hidden w-full rounded-lg border bg-white p-1 shadow-sm">
-          <button type="button" onClick={() => setMobilePanel('write')} aria-pressed={mobilePanel === 'write'} className={`flex-1 rounded-md py-2 text-sm font-semibold transition-colors ${mobilePanel === 'write' ? 'bg-blue-600 text-white' : 'text-slate-600'}`}>Write</button>
-          <button type="button" onClick={() => setMobilePanel('preview')} aria-pressed={mobilePanel === 'preview'} className={`flex-1 rounded-md py-2 text-sm font-semibold transition-colors ${mobilePanel === 'preview' ? 'bg-blue-600 text-white' : 'text-slate-600'}`}>Preview</button>
-        </div>
-        
-        {/* EDITOR PANEL */}
-        <div className={`w-full lg:w-1/2 flex flex-col rounded-xl shadow-xl border overflow-hidden transition-colors h-[65vh] lg:h-full ${mobilePanel === 'write' ? 'flex' : 'hidden lg:flex'} ${isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
-          <div className={`p-4 border-b transition-colors shrink-0 ${isDarkMode ? 'bg-slate-800 border-slate-700' : 'bg-slate-50 border-slate-100'} flex flex-col gap-4`}>
-            {/* Row 1: Text Formatting */}
-            <div className="flex flex-wrap gap-3 justify-between items-center">
-              <div className="flex flex-wrap gap-2 items-center">
-                <div className={`flex rounded-md overflow-hidden border ${isDarkMode ? 'border-slate-600' : 'border-slate-300'}`}>
-                  {['#000000', '#000f55', '#cc0000', '#1a5c20'].map(c => (
-                    <button key={c} onMouseDown={preventFocusLoss} onClick={() => applyFormat('foreColor', c)} className="w-8 h-8 hover:opacity-80 transition-opacity" style={{ backgroundColor: c }} title="Ink Color" />
-                  ))}
-                </div>
-                <div className={`w-px h-6 mx-1 ${isDarkMode ? 'bg-slate-600' : 'bg-slate-300'} hidden sm:block`}></div>
-                <button onMouseDown={preventFocusLoss} onClick={() => applyFormat('bold')} className={`p-2 rounded hover:bg-opacity-20 hover:bg-slate-500 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`} title="Bold"><Bold size={18} /></button>
-                <button onMouseDown={preventFocusLoss} onClick={() => applyFormat('underline')} className={`p-2 rounded hover:bg-opacity-20 hover:bg-slate-500 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`} title="Underline"><Underline size={18} /></button>
-                <button onMouseDown={preventFocusLoss} onClick={() => setIsDrawingMode(!isDrawingMode)} className={`p-2 rounded transition-colors ml-2 ${isDrawingMode ? 'bg-blue-600 text-white shadow-md transform scale-105' : 'bg-blue-50 text-blue-600 hover:bg-blue-100'}`} title="Toggle Pen Mode"><PenTool size={16} /></button>
-                <button onMouseDown={preventFocusLoss} onClick={undoDrawing} className="p-2 rounded hover:bg-slate-100 text-slate-600" title="Undo Last Stroke"><Undo2 size={16} /></button>
-                <button onMouseDown={preventFocusLoss} onClick={copyAIPrompt} className="p-2 rounded bg-purple-100 text-purple-700 hover:bg-purple-200 transition-colors ml-2 flex gap-1 items-center font-bold text-xs" title="Copy AI Prompt"><Bot size={16} /> Prompt</button>
-                <button onMouseDown={preventFocusLoss} onClick={pasteAIHtml} className="p-2 rounded bg-green-100 text-green-700 hover:bg-green-200 transition-colors ml-1 flex gap-1 items-center font-bold text-xs" title="Paste AI HTML Code"><FilePlus size={16} /> Paste AI</button>
-              </div>
-              <div className="flex gap-2 items-center mt-2 sm:mt-0">
-                <div className="relative case-selector">
-                  <button onMouseDown={preventFocusLoss} onClick={() => setIsCaseMenuOpen(!isCaseMenuOpen)} className={`flex items-center gap-1 px-3 py-1.5 rounded border text-sm font-medium ${isDarkMode ? 'border-slate-600 text-slate-200 hover:bg-slate-700' : 'border-slate-300 text-slate-700 hover:bg-slate-50'}`}>
-                    <ArrowUpNarrowWide size={14} />
-                    <span className="hidden sm:inline">Case</span>
-                    <ChevronDown size={12} className="opacity-50" />
-                  </button>
-                  {isCaseMenuOpen && (
-                    <div className="absolute top-full left-0 mt-2 w-32 bg-white border rounded-lg shadow-xl z-50 overflow-hidden py-1">
-                      <button onMouseDown={preventFocusLoss} onClick={() => changeCase('upper')} className="w-full text-left px-4 py-2 text-sm hover:bg-blue-50 text-black flex items-center gap-2"><CaseUpper size={14} /> UPPER</button>
-                      <button onMouseDown={preventFocusLoss} onClick={() => changeCase('lower')} className="w-full text-left px-4 py-2 text-sm hover:bg-blue-50 text-black flex items-center gap-2"><CaseLower size={14} /> lower</button>
-                      <button onMouseDown={preventFocusLoss} onClick={() => changeCase('title')} className="w-full text-left px-4 py-2 text-sm hover:bg-blue-50 text-black flex items-center gap-2"><CaseSensitive size={14} /> Title</button>
-                    </div>
-                  )}
-                </div>
-                <div className="relative font-selector">
-                  <button onMouseDown={preventFocusLoss} onClick={() => setIsFontMenuOpen(!isFontMenuOpen)} className={`flex items-center gap-1 px-3 py-1.5 rounded border text-sm font-medium ${isDarkMode ? 'border-slate-600 text-slate-200 hover:bg-slate-700' : 'border-slate-300 text-slate-700 hover:bg-slate-50'}`}>
-                    <FontIcon size={14} />
-                    <span className="max-w-[80px] truncate">{CURRENT_FONT.label}</span>
-                    <ChevronDown size={12} className="opacity-50" />
-                  </button>
-                  {isFontMenuOpen && (
-                    <div className="absolute top-full left-0 mt-2 w-48 bg-white border rounded-lg shadow-xl z-50 overflow-hidden py-1">
-                      {FONT_OPTIONS.map((f, idx) => (
-                        <button key={f.id} onMouseDown={preventFocusLoss} onClick={() => { setActiveFontIndex(idx); setIsFontMenuOpen(false); }} className={`w-full text-left px-4 py-2.5 text-sm hover:bg-blue-50 flex items-center justify-between group ${activeFontIndex === idx ? 'bg-blue-50 text-blue-600' : 'text-slate-700'}`}>
-                          <span style={{ fontFamily: f.family }}>{f.label}</span>
-                          {activeFontIndex === idx && <div className="w-1.5 h-1.5 rounded-full bg-blue-600"></div>}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <button onMouseDown={preventFocusLoss} onClick={deleteSelectedImage} className={`p-2 rounded border hover:bg-red-100 text-red-500 ${isDarkMode ? 'border-slate-600 hover:bg-red-900' : 'border-slate-200'} ${selectedImage ? 'ring-2 ring-red-400' : ''}`} title="Delete Selected Item"><Delete size={18} /></button>
-                <button onMouseDown={preventFocusLoss} onClick={openImageModal} className={`p-2 rounded border cursor-pointer hover:bg-opacity-10 ${isDarkMode ? 'border-slate-600 text-slate-300 hover:bg-white' : 'border-slate-200 text-slate-700 hover:bg-black'}`} title="Insert Image with Ratio"><ImageIcon size={18} /></button>
-                <button onMouseDown={preventFocusLoss} onClick={clearEditor} className={`p-2 rounded transition-all ml-1 flex gap-1 items-center font-bold text-xs ${clearConfirmStage === 0 ? 'bg-slate-100 text-slate-600 hover:bg-slate-200' : clearConfirmStage === 1 ? 'bg-orange-100 text-orange-600' : 'bg-red-100 text-red-600 ring-2 ring-red-400'}`} title="Reset/New Page">
-                  {clearConfirmStage === 0 ? <><RefreshCw size={16} /></> : clearConfirmStage === 1 ? "New Page?" : "Really??"}
-                </button>
-              </div>
-            </div>
-
-            {/* Row 2: Table Tools */}
-            <div className="flex items-center gap-2 p-2 rounded-lg bg-blue-50/50 border border-blue-100 flex-wrap">
-              <span className="text-xs font-bold text-blue-800 px-2">Table:</span>
-              <button onMouseDown={preventFocusLoss} onClick={insertTable} className="p-1.5 rounded hover:bg-blue-100 text-blue-800" title="New Table"><TableIcon size={16} /></button>
-              <div className="w-px h-4 bg-blue-200"></div>
-              <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('addRow')} className="p-1.5 rounded hover:bg-blue-100 text-blue-800 flex gap-1 text-xs items-center" title="Add Row"><Rows size={14} /><Plus size={10} /></button>
-              <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('delRow')} className="p-1.5 rounded hover:bg-red-100 text-red-600 flex gap-1 text-xs items-center" title="Delete Row"><Rows size={14} /><Trash2 size={10} /></button>
-              <div className="w-px h-4 bg-blue-200"></div>
-              <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('addCol')} className="p-1.5 rounded hover:bg-blue-100 text-blue-800 flex gap-1 text-xs items-center" title="Add Col"><Columns size={14} /><Plus size={10} /></button>
-              <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('delCol')} className="p-1.5 rounded hover:bg-red-100 text-red-600 flex gap-1 text-xs items-center" title="Delete Col"><Columns size={14} /><Trash2 size={10} /></button>
-              <div className="w-px h-4 bg-blue-200"></div>
-              <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('mergeRight')} className="p-1.5 rounded hover:bg-purple-100 text-purple-800 flex gap-1 text-xs items-center" title="Merge Right"><ArrowRightFromLine size={14} /></button>
-              <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('mergeDown')} className="p-1.5 rounded hover:bg-purple-100 text-purple-800 flex gap-1 text-xs items-center" title="Merge Down"><ArrowDownFromLine size={14} /></button>
-              <div className="w-px h-4 bg-blue-200"></div>
-              <button onMouseDown={preventFocusLoss} onClick={() => applyAlignment('left')} className="p-1.5 rounded hover:bg-blue-100 text-blue-800" title="Align Left"><AlignLeft size={14} /></button>
-              <button onMouseDown={preventFocusLoss} onClick={() => applyAlignment('center')} className="p-1.5 rounded hover:bg-blue-100 text-blue-800" title="Align Center"><AlignCenter size={14} /></button>
-              <button onMouseDown={preventFocusLoss} onClick={() => applyAlignment('right')} className="p-1.5 rounded hover:bg-blue-100 text-blue-800" title="Align Right"><AlignRight size={14} /></button>
-              <div className="w-px h-4 bg-blue-200"></div>
-              <button onMouseDown={preventFocusLoss} onClick={() => setTableFloat('left')} className="px-2 py-1 rounded hover:bg-blue-100 text-blue-800 text-xs" title="Wrap text to the right of table">Float L</button>
-              <button onMouseDown={preventFocusLoss} onClick={() => setTableFloat('right')} className="px-2 py-1 rounded hover:bg-blue-100 text-blue-800 text-xs" title="Wrap text to the left of table">Float R</button>
-              <button onMouseDown={preventFocusLoss} onClick={() => setTableFloat('none')} className="px-2 py-1 rounded hover:bg-blue-100 text-blue-800 text-xs" title="Reset table wrapping">Inline</button>
-            </div>
-
-            {/* Row 3: Settings */}
-            <div className="grid grid-cols-2 gap-6 pt-2">
-              <div className="space-y-3">
-                <div className="flex justify-between text-xs font-semibold uppercase tracking-wider opacity-70"><span>Messiness</span> <span>{skewFactor}</span></div>
-                <input type="range" min="0" max="3" step="0.5" value={skewFactor} onChange={(e) => setSkewFactor(parseFloat(e.target.value))} />
-                <div className="flex justify-between text-xs font-semibold uppercase tracking-wider opacity-70 mt-1"><span>Font Size</span> <span>{baseFontSize}px</span></div>
-                <input type="range" min="14" max="32" step="1" value={baseFontSize} onChange={(e) => setBaseFontSize(parseInt(e.target.value))} />
-                <div className="flex justify-between text-xs font-semibold uppercase tracking-wider opacity-70 mt-1"><span>Humanize</span> <span>{humanizeFactor}</span></div>
-                <input type="range" min="0" max="5" step="0.5" value={humanizeFactor} onChange={(e) => setHumanizeFactor(parseFloat(e.target.value))} />
-              </div>
-              <div className="space-y-3">
-                <div className="flex justify-between text-xs font-semibold uppercase tracking-wider opacity-70"><span>Letter Spacing</span> <span>{spacingFactor}px</span></div>
-                <input type="range" min="-2" max="10" step="0.5" value={spacingFactor} onChange={(e) => setSpacingFactor(parseFloat(e.target.value))} />
-                <div className="flex justify-between text-xs font-semibold uppercase tracking-wider opacity-70 mt-1"><span>Line Opacity</span> <span>{Math.round(lineOpacity * 100)}%</span></div>
-                <input type="range" min="0" max="1" step="0.1" value={lineOpacity} onChange={(e) => setLineOpacity(parseFloat(e.target.value))} />
-                <div className="flex gap-2 pt-1">
-                  <button onMouseDown={preventFocusLoss} onClick={() => setPaperType(prev => prev === 'lined' ? 'grid' : prev === 'grid' ? 'blank' : 'lined')} className={`flex-1 py-1.5 rounded text-xs font-medium border flex items-center justify-center gap-2 transition-colors ${isDarkMode ? 'border-slate-600 hover:bg-slate-700' : 'border-slate-300 hover:bg-slate-100'}`}>
-                    {paperType === 'lined' ? <><AlignJustify size={14} /> Lined</> : paperType === 'grid' ? <><Grid3X3 size={14} /> Grid</> : <><Type size={14} /> Blank</>}
-                  </button>
-                  <button onMouseDown={preventFocusLoss} onClick={() => setScanEffect(!scanEffect)} className={`flex-1 py-1.5 rounded text-xs font-medium border flex items-center justify-center gap-2 transition-colors ${scanEffect ? 'bg-blue-600 text-white border-blue-600 shadow-inner' : (isDarkMode ? 'border-slate-600 hover:bg-slate-700' : 'border-slate-300 hover:bg-slate-100')}`}>
-                    <ScanLine size={14} /> {scanEffect ? 'Scanner ON' : 'Scanner'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* EDITOR */}
-          <div className="flex-1 overflow-y-auto bg-white text-slate-900 relative" onClick={handleEditorClick}>
-            <div ref={editorRef} contentEditable className="min-h-full p-8 outline-none font-sans text-lg leading-relaxed" />
-          </div>
-        </div>
-
-        {/* PREVIEW PANEL */}
-        <div ref={containerRef} className={`w-full lg:w-1/2 overflow-y-auto rounded-xl shadow-inner border p-4 sm:p-6 flex flex-col items-center gap-4 sm:gap-6 lg:h-full ${mobilePanel === 'preview' ? 'flex' : 'hidden lg:flex'} ${isDarkMode ? 'bg-slate-900/50 border-slate-700' : 'bg-slate-200 border-slate-300'}`}>
-          {/* Zoom Controls */}
-          <div className="flex items-center gap-4 mb-2 shrink-0 sticky top-0 bg-inherit z-10 py-2 rounded-lg">
-            <button onClick={() => setZoom(Math.max(0.2, zoom - 0.1))} className="p-2 rounded hover:bg-slate-300"><ZoomOut size={18} /></button>
-            <span className="text-sm font-medium whitespace-nowrap">{Math.round(zoom * 100)}%</span>
-            <button onClick={() => setZoom(Math.min(1.2, zoom + 0.1))} className="p-2 rounded hover:bg-slate-300"><ZoomIn size={18} /></button>
-            <button onClick={() => setZoom(0.4)} className="p-2 rounded hover:bg-slate-300 text-xs font-medium">Reset</button>
-          </div>
-
-          {/* Canvas Pages */}
-          <div className="flex flex-col items-center w-full">
-            {pages.map((_, i) => (
-              <div 
-                key={i} 
-                className="relative group shrink-0" 
-                style={{ 
-                  width: CANVAS_WIDTH * zoom, 
-                  height: CANVAS_HEIGHT * zoom, 
-                  marginBottom: '24px'
-                }}
-              >
-                <span className={`absolute -left-10 top-0 font-bold text-xs opacity-50 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>Pg {i + 1}</span>
-                <canvas
-                  ref={el => { canvasRefs.current[i] = el; }}
-                  width={CANVAS_WIDTH}
-                  height={CANVAS_HEIGHT}
-                  className={`bg-white shadow-2xl rounded-sm transition-transform duration-300 origin-top-left ${isDrawingMode ? 'cursor-crosshair touch-none' : 'hover:scale-[1.01]'}`}
-                  style={{ transform: `scale(${zoom})` }}
-                  onPointerDown={(e) => startDrawing(i, e)}
-                  onPointerMove={(e) => drawMove(i, e)}
-                  onPointerUp={(e) => stopDrawing(i, e)}
-                  onPointerLeave={(e) => stopDrawing(i, e)}
-                />
-              </div>
-            ))}
-          </div>
-          {pages.length === 0 && (
-            <div className="text-center py-12 opacity-50">
-              <Type size={48} className="mx-auto mb-4" />
-              <p>Start typing in the editor above to see preview</p>
-            </div>
-          )}
+      {/* MOBILE / TABLET MODE TABS */}
+      <div className={`flex lg:hidden shrink-0 px-3 py-2 border-b ${isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
+        <div className={`grid grid-cols-3 gap-1 w-full p-1 rounded-xl ${isDarkMode ? 'bg-slate-800' : 'bg-slate-100'}`}>
+          <button
+            type="button"
+            onClick={() => { setAppView('studio'); setMobilePanel('write'); }}
+            className={`py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${!isMergeVisible && mobilePanel === 'write' ? 'bg-blue-600 text-white shadow-sm' : (isDarkMode ? 'text-slate-300' : 'text-slate-600')}`}
+          >
+            <PenLine size={13} /> Write
+          </button>
+          <button
+            type="button"
+            onClick={() => { setAppView('studio'); setMobilePanel('preview'); }}
+            className={`py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${!isMergeVisible && mobilePanel === 'preview' ? 'bg-blue-600 text-white shadow-sm' : (isDarkMode ? 'text-slate-300' : 'text-slate-600')}`}
+          >
+            <Eye size={13} /> Preview {pages.length > 0 ? `(${pages.length})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => { setAppView('merge'); setMobilePanel('merge'); }}
+            className={`py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${isMergeVisible ? 'bg-blue-600 text-white shadow-sm' : (isDarkMode ? 'text-slate-300' : 'text-slate-600')}`}
+          >
+            <Layers size={13} /> Merge PDF
+          </button>
         </div>
       </div>
+
+      {/* MAIN WORKSPACE */}
+      <main className="flex-1 min-h-0 w-full relative overflow-hidden">
+        {/* STUDIO VIEW (Keep mounted even when on Merge tab so canvas refs stay live!) */}
+        <div className={`max-w-[1440px] w-full h-full mx-auto flex flex-col lg:flex-row gap-3 sm:gap-4 p-2.5 sm:p-4 ${isMergeVisible ? 'hidden' : 'flex'}`}>
+          {/* EDITOR PANEL */}
+          <div className={`w-full lg:w-1/2 h-full min-h-0 flex-col rounded-2xl shadow-sm border overflow-hidden transition-colors ${showEditorPane ? 'flex' : 'hidden lg:flex'} ${isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
+            {/* Compact Toolbar */}
+            <div className={`px-3 py-2.5 border-b shrink-0 flex flex-col gap-2 ${isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+              {/* Row 1: Core Formatting */}
+              <div className="flex flex-wrap gap-1.5 items-center justify-between">
+                <div className="flex flex-wrap gap-1.5 items-center">
+                  <div className={`flex rounded-lg overflow-hidden border ${isDarkMode ? 'border-slate-700' : 'border-slate-300'}`}>
+                    {['#000000', '#000f55', '#cc0000', '#1a5c20'].map(c => (
+                      <button key={c} onMouseDown={preventFocusLoss} onClick={() => applyFormat('foreColor', c)} className={`w-6 h-6 sm:w-7 sm:h-7 hover:opacity-80 transition-opacity ${inkColor === c ? 'ring-2 ring-inset ring-white/80' : ''}`} style={{ backgroundColor: c }} title="Ink Color" />
+                    ))}
+                  </div>
+                  <button onMouseDown={preventFocusLoss} onClick={() => applyFormat('bold')} className={`p-1.5 rounded-lg border border-transparent hover:border-slate-400/30 ${isDarkMode ? 'text-slate-200 hover:bg-slate-800' : 'text-slate-700 hover:bg-slate-200/70'}`} title="Bold"><Bold size={16} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => applyFormat('underline')} className={`p-1.5 rounded-lg border border-transparent hover:border-slate-400/30 ${isDarkMode ? 'text-slate-200 hover:bg-slate-800' : 'text-slate-700 hover:bg-slate-200/70'}`} title="Underline"><Underline size={16} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => setIsDrawingMode(!isDrawingMode)} className={`p-1.5 rounded-lg transition-colors ${isDrawingMode ? 'bg-blue-600 text-white shadow-sm' : (isDarkMode ? 'bg-slate-800 text-blue-400 hover:bg-slate-700' : 'bg-blue-50 text-blue-600 hover:bg-blue-100')}`} title="Toggle Pen Mode"><PenTool size={15} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={undoDrawing} className={`p-1.5 rounded-lg ${isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-slate-200/70'}`} title="Undo Last Stroke"><Undo2 size={15} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={copyAIPrompt} className={`px-2 py-1.5 rounded-lg flex gap-1 items-center font-semibold text-xs transition-colors ${isDarkMode ? 'bg-purple-950/70 text-purple-300 hover:bg-purple-900/70' : 'bg-purple-100 text-purple-700 hover:bg-purple-200'}`} title="Copy AI Prompt"><Bot size={14} /><span className="hidden sm:inline">Prompt</span></button>
+                  <button onMouseDown={preventFocusLoss} onClick={pasteAIHtml} className={`px-2 py-1.5 rounded-lg flex gap-1 items-center font-semibold text-xs transition-colors ${isDarkMode ? 'bg-emerald-950/70 text-emerald-300 hover:bg-emerald-900/70' : 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200'}`} title="Paste AI HTML Code"><FilePlus size={14} /><span className="hidden sm:inline">Paste AI</span></button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {/* Case Menu */}
+                  <div className="relative case-selector">
+                    <button onMouseDown={preventFocusLoss} onClick={() => setIsCaseMenuOpen(!isCaseMenuOpen)} className={`flex items-center gap-1 px-2 py-1.5 rounded-lg border text-xs font-medium ${isDarkMode ? 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700' : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'}`}>
+                      <ArrowUpNarrowWide size={13} />
+                      <ChevronDown size={11} className="opacity-60" />
+                    </button>
+                    {isCaseMenuOpen && (
+                      <>
+                        <div className="fixed inset-0 bg-black/40 z-[210] sm:hidden" onClick={() => setIsCaseMenuOpen(false)} />
+                        <div className={`fixed left-4 right-4 bottom-6 sm:bottom-auto sm:left-auto sm:right-0 sm:absolute sm:top-full sm:mt-1.5 sm:w-36 border rounded-2xl sm:rounded-xl shadow-2xl z-[220] overflow-hidden py-1.5 sm:py-1 ${isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`}>
+                          <div className={`sm:hidden px-4 py-2 text-xs font-semibold border-b flex items-center justify-between ${isDarkMode ? 'border-slate-700 text-slate-300' : 'border-slate-100 text-slate-600'}`}>
+                            <span>Change Text Case</span>
+                            <button type="button" onClick={() => setIsCaseMenuOpen(false)}><X size={14} /></button>
+                          </div>
+                          <button onMouseDown={preventFocusLoss} onClick={() => changeCase('upper')} className={`w-full text-left px-4 sm:px-3 py-2.5 sm:py-2 text-sm sm:text-xs flex items-center gap-2 ${isDarkMode ? 'hover:bg-slate-700' : 'hover:bg-blue-50'}`}><CaseUpper size={14} /> UPPER</button>
+                          <button onMouseDown={preventFocusLoss} onClick={() => changeCase('lower')} className={`w-full text-left px-4 sm:px-3 py-2.5 sm:py-2 text-sm sm:text-xs flex items-center gap-2 ${isDarkMode ? 'hover:bg-slate-700' : 'hover:bg-blue-50'}`}><CaseLower size={14} /> lower</button>
+                          <button onMouseDown={preventFocusLoss} onClick={() => changeCase('title')} className={`w-full text-left px-4 sm:px-3 py-2.5 sm:py-2 text-sm sm:text-xs flex items-center gap-2 ${isDarkMode ? 'hover:bg-slate-700' : 'hover:bg-blue-50'}`}><CaseSensitive size={14} /> Title</button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Font Menu */}
+                  <div className="relative font-selector">
+                    <button onMouseDown={preventFocusLoss} onClick={() => setIsFontMenuOpen(!isFontMenuOpen)} className={`flex items-center gap-1 px-2 py-1.5 rounded-lg border text-xs font-medium ${isDarkMode ? 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700' : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'}`}>
+                      <FontIcon size={13} />
+                      <span className="max-w-[74px] truncate">{CURRENT_FONT.label}</span>
+                      <ChevronDown size={11} className="opacity-60" />
+                    </button>
+                    {isFontMenuOpen && (
+                      <>
+                        <div className="fixed inset-0 bg-black/45 backdrop-blur-[1px] z-[210] sm:hidden" onClick={() => setIsFontMenuOpen(false)} />
+                        <div className={`fixed left-3 right-3 bottom-4 max-h-[68vh] sm:bottom-auto sm:left-auto sm:right-0 sm:absolute sm:top-full sm:mt-1.5 sm:w-64 sm:max-h-80 overflow-y-auto border rounded-2xl sm:rounded-xl shadow-2xl z-[220] py-1.5 sm:py-1 ${isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`}>
+                          <div className={`sm:hidden sticky top-0 z-10 px-4 py-2.5 text-xs font-bold uppercase tracking-wide border-b flex items-center justify-between ${isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-100 text-slate-600'}`}>
+                            <span>Handwriting Font</span>
+                            <button type="button" onClick={() => setIsFontMenuOpen(false)} className="p-1 -mr-1 rounded-md"><X size={16} /></button>
+                          </div>
+                          {FONT_OPTIONS.map((f, idx) => (
+                            <button
+                              key={f.id}
+                              onMouseDown={preventFocusLoss}
+                              onClick={() => { setActiveFontIndex(idx); setIsFontMenuOpen(false); }}
+                              className={`w-full text-left px-4 sm:px-3.5 py-2.5 sm:py-2 text-base sm:text-sm flex items-center justify-between gap-2 ${activeFontIndex === idx
+                                ? (isDarkMode ? 'bg-blue-500/20 text-blue-300' : 'bg-blue-50 text-blue-600')
+                                : (isDarkMode ? 'hover:bg-slate-700 text-slate-200' : 'hover:bg-slate-50 text-slate-700')
+                              }`}
+                            >
+                              <span style={{ fontFamily: f.family }} className="truncate">{f.label}</span>
+                              {activeFontIndex === idx && <div className="w-2 h-2 sm:w-1.5 sm:h-1.5 rounded-full bg-blue-500 shrink-0" />}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <button onMouseDown={preventFocusLoss} onClick={openImageModal} className={`p-1.5 rounded-lg border transition-colors ${isDarkMode ? 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`} title="Insert Image"><ImageIcon size={15} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={deleteSelectedImage} className={`p-1.5 rounded-lg border text-red-500 transition-colors ${isDarkMode ? 'border-slate-700 bg-slate-800 hover:bg-red-950/60' : 'border-slate-200 bg-white hover:bg-red-50'} ${selectedImage ? 'ring-2 ring-red-400' : ''}`} title="Delete Selected Item"><Delete size={15} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={clearEditor} className={`px-2 py-1.5 rounded-lg transition-all flex gap-1 items-center font-bold text-xs ${clearConfirmStage === 0 ? (isDarkMode ? 'bg-slate-800 text-slate-300 hover:bg-slate-700' : 'bg-slate-200/70 text-slate-600 hover:bg-slate-200') : clearConfirmStage === 1 ? 'bg-orange-100 text-orange-700' : 'bg-red-600 text-white'}`} title="Reset/New Page">
+                    {clearConfirmStage === 0 ? <RefreshCw size={14} /> : clearConfirmStage === 1 ? 'New?' : 'Sure?'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Row 2: Collapsible Tray Switcher */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onMouseDown={preventFocusLoss}
+                    onClick={() => setToolbarTray(prev => prev === 'style' ? 'none' : 'style')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border transition-colors ${toolbarTray === 'style'
+                      ? (isDarkMode ? 'bg-blue-500/20 border-blue-500/60 text-blue-300' : 'bg-blue-50 border-blue-200 text-blue-700')
+                      : (isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50')
+                    }`}
+                  >
+                    <SlidersHorizontal size={12} /> Paper &amp; Style
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={preventFocusLoss}
+                    onClick={() => setToolbarTray(prev => prev === 'table' ? 'none' : 'table')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border transition-colors ${toolbarTray === 'table'
+                      ? (isDarkMode ? 'bg-blue-500/20 border-blue-500/60 text-blue-300' : 'bg-blue-50 border-blue-200 text-blue-700')
+                      : (isDarkMode ? 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50')
+                    }`}
+                  >
+                    <TableIcon size={12} /> Table Tools
+                  </button>
+                </div>
+                <span className={`text-[11px] font-medium ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
+                  {pages.length} page{pages.length !== 1 ? 's' : ''}
+                </span>
+              </div>
+
+              {/* Expandable Tray: Paper & Handwriting Settings */}
+              {toolbarTray === 'style' && (
+                <div className={`grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2.5 p-2.5 rounded-xl border ${isDarkMode ? 'bg-slate-800/60 border-slate-700' : 'bg-white border-slate-200'}`}>
+                  <div>
+                    <div className="flex justify-between text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-1"><span>Messiness</span><span>{skewFactor}</span></div>
+                    <input type="range" min="0" max="3" step="0.5" value={skewFactor} onChange={(e) => setSkewFactor(parseFloat(e.target.value))} />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-1"><span>Font Size</span><span>{baseFontSize}px</span></div>
+                    <input type="range" min="14" max="32" step="1" value={baseFontSize} onChange={(e) => setBaseFontSize(parseInt(e.target.value))} />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-1"><span>Humanize</span><span>{humanizeFactor}</span></div>
+                    <input type="range" min="0" max="5" step="0.5" value={humanizeFactor} onChange={(e) => setHumanizeFactor(parseFloat(e.target.value))} />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-1"><span>Spacing</span><span>{spacingFactor}px</span></div>
+                    <input type="range" min="-2" max="10" step="0.5" value={spacingFactor} onChange={(e) => setSpacingFactor(parseFloat(e.target.value))} />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[10px] font-semibold uppercase tracking-wide opacity-70 mb-1"><span>Lines</span><span>{Math.round(lineOpacity * 100)}%</span></div>
+                    <input type="range" min="0" max="1" step="0.1" value={lineOpacity} onChange={(e) => setLineOpacity(parseFloat(e.target.value))} />
+                  </div>
+                  <div className="flex gap-1.5 items-end">
+                    <button onMouseDown={preventFocusLoss} onClick={() => setPaperType(prev => prev === 'lined' ? 'grid' : prev === 'grid' ? 'blank' : 'lined')} className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-medium border flex items-center justify-center gap-1 transition-colors ${isDarkMode ? 'border-slate-600 bg-slate-800 hover:bg-slate-700' : 'border-slate-300 bg-slate-50 hover:bg-slate-100'}`}>
+                      {paperType === 'lined' ? <><AlignJustify size={12} /> Lined</> : paperType === 'grid' ? <><Grid3X3 size={12} /> Grid</> : <><Type size={12} /> Blank</>}
+                    </button>
+                    <button onMouseDown={preventFocusLoss} onClick={() => setScanEffect(!scanEffect)} className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-medium border flex items-center justify-center gap-1 transition-colors ${scanEffect ? 'bg-blue-600 text-white border-blue-600' : (isDarkMode ? 'border-slate-600 bg-slate-800 hover:bg-slate-700' : 'border-slate-300 bg-slate-50 hover:bg-slate-100')}`}>
+                      <ScanLine size={12} /> {scanEffect ? 'Scan' : 'Scan'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Expandable Tray: Table Tools */}
+              {toolbarTray === 'table' && (
+                <div className={`flex items-center gap-1.5 p-2 rounded-xl border flex-wrap ${isDarkMode ? 'bg-slate-800/60 border-slate-700' : 'bg-blue-50/60 border-blue-100'}`}>
+                  <button onMouseDown={preventFocusLoss} onClick={insertTable} className={`p-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="New Table"><TableIcon size={14} /> New</button>
+                  <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-700' : 'bg-blue-200'}`} />
+                  <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('addRow')} className={`p-1.5 rounded-lg flex gap-0.5 text-xs items-center ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Add Row"><Rows size={14} /><Plus size={10} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('delRow')} className={`p-1.5 rounded-lg flex gap-0.5 text-xs items-center text-red-500 ${isDarkMode ? 'hover:bg-red-950/60' : 'hover:bg-red-100'}`} title="Delete Row"><Rows size={14} /><Trash2 size={10} /></button>
+                  <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-700' : 'bg-blue-200'}`} />
+                  <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('addCol')} className={`p-1.5 rounded-lg flex gap-0.5 text-xs items-center ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Add Col"><Columns size={14} /><Plus size={10} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('delCol')} className={`p-1.5 rounded-lg flex gap-0.5 text-xs items-center text-red-500 ${isDarkMode ? 'hover:bg-red-950/60' : 'hover:bg-red-100'}`} title="Delete Col"><Columns size={14} /><Trash2 size={10} /></button>
+                  <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-700' : 'bg-blue-200'}`} />
+                  <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('mergeRight')} className={`p-1.5 rounded-lg ${isDarkMode ? 'hover:bg-slate-700 text-purple-300' : 'hover:bg-purple-100 text-purple-800'}`} title="Merge Right"><ArrowRightFromLine size={14} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => modifyTable('mergeDown')} className={`p-1.5 rounded-lg ${isDarkMode ? 'hover:bg-slate-700 text-purple-300' : 'hover:bg-purple-100 text-purple-800'}`} title="Merge Down"><ArrowDownFromLine size={14} /></button>
+                  <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-700' : 'bg-blue-200'}`} />
+                  <button onMouseDown={preventFocusLoss} onClick={() => applyAlignment('left')} className={`p-1.5 rounded-lg ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Align Left"><AlignLeft size={14} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => applyAlignment('center')} className={`p-1.5 rounded-lg ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Align Center"><AlignCenter size={14} /></button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => applyAlignment('right')} className={`p-1.5 rounded-lg ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Align Right"><AlignRight size={14} /></button>
+                  <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-700' : 'bg-blue-200'}`} />
+                  <button onMouseDown={preventFocusLoss} onClick={() => setTableFloat('left')} className={`px-2 py-1 rounded-lg text-[11px] font-medium ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Float Left">Float L</button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => setTableFloat('right')} className={`px-2 py-1 rounded-lg text-[11px] font-medium ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Float Right">Float R</button>
+                  <button onMouseDown={preventFocusLoss} onClick={() => setTableFloat('none')} className={`px-2 py-1 rounded-lg text-[11px] font-medium ${isDarkMode ? 'hover:bg-slate-700 text-blue-300' : 'hover:bg-blue-100 text-blue-800'}`} title="Inline">Inline</button>
+                </div>
+              )}
+            </div>
+
+            {/* EDITOR CANVAS */}
+            <div className={`flex-1 min-h-0 overflow-y-auto relative ${isDarkMode ? 'bg-slate-950/60 text-slate-100' : 'bg-white text-slate-900'}`} onClick={handleEditorClick}>
+              <div ref={editorRef} contentEditable className="min-h-full p-4 sm:p-6 outline-none font-sans text-base sm:text-lg leading-relaxed" />
+            </div>
+          </div>
+
+          {/* PREVIEW PANEL */}
+          <div ref={containerRef} className={`w-full lg:w-1/2 h-full min-h-0 overflow-y-auto overflow-x-auto rounded-2xl shadow-inner border flex-col items-center gap-4 p-3 sm:p-5 ${showPreviewPane ? 'flex' : 'hidden lg:flex'} ${isDarkMode ? 'bg-slate-900/60 border-slate-800' : 'bg-slate-200/80 border-slate-300'}`}>
+            {/* Sticky Zoom Controls */}
+            <div className={`flex items-center gap-2 shrink-0 sticky top-0 z-10 px-3 py-1.5 rounded-full border shadow-sm backdrop-blur-md ${isDarkMode ? 'bg-slate-900/90 border-slate-700 text-slate-200' : 'bg-white/90 border-slate-300 text-slate-700'}`}>
+              <button onClick={() => setZoom(z => Math.max(0.2, Math.round((z - 0.08) * 100) / 100))} className={`p-1.5 rounded-full ${isDarkMode ? 'hover:bg-slate-800' : 'hover:bg-slate-100'}`} title="Zoom out"><ZoomOut size={16} /></button>
+              <span className="text-xs font-semibold tabular-nums w-11 text-center">{Math.round(zoom * 100)}%</span>
+              <button onClick={() => setZoom(z => Math.min(1.2, Math.round((z + 0.08) * 100) / 100))} className={`p-1.5 rounded-full ${isDarkMode ? 'hover:bg-slate-800' : 'hover:bg-slate-100'}`} title="Zoom in"><ZoomIn size={16} /></button>
+              <div className={`w-px h-4 ${isDarkMode ? 'bg-slate-700' : 'bg-slate-300'}`} />
+              <button onClick={fitPreviewZoom} className={`px-2 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 ${isDarkMode ? 'hover:bg-slate-800' : 'hover:bg-slate-100'}`} title="Fit to panel"><Maximize2 size={12} /> Fit</button>
+            </div>
+
+            {/* Canvas Pages */}
+            <div className="flex flex-col items-center w-full pb-6">
+              {pages.map((_, i) => (
+                <div key={i} className="flex flex-col items-start mb-6 shrink-0">
+                  <span className={`text-[11px] font-semibold mb-1 px-1 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>Page {i + 1}</span>
+                  <div
+                    className="relative overflow-hidden rounded-sm shadow-xl"
+                    style={{
+                      width: CANVAS_WIDTH * zoom,
+                      height: CANVAS_HEIGHT * zoom,
+                    }}
+                  >
+                    <canvas
+                      ref={el => { canvasRefs.current[i] = el; }}
+                      width={CANVAS_WIDTH}
+                      height={CANVAS_HEIGHT}
+                      className={`bg-white origin-top-left ${isDrawingMode ? 'cursor-crosshair touch-none' : ''}`}
+                      style={{ transform: `scale(${zoom})` }}
+                      onPointerDown={(e) => startDrawing(i, e)}
+                      onPointerMove={(e) => drawMove(i, e)}
+                      onPointerUp={(e) => stopDrawing(i, e)}
+                      onPointerLeave={(e) => stopDrawing(i, e)}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {pages.length === 0 && (
+              <div className="text-center py-12 opacity-50">
+                <Type size={44} className="mx-auto mb-3" />
+                <p className="text-sm">Start typing in the editor to see your handwritten preview</p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* MERGE PDF (IGNOU) VIEW */}
+        {isMergeVisible && (
+          <MergePdfPanel
+            isDarkMode={isDarkMode}
+            currentHandwrittenPageCount={pages.length}
+            activeFontFamily={CURRENT_FONT.family}
+            activeFontLabel={CURRENT_FONT.label}
+            humanizeFactor={humanizeFactor}
+            skewFactor={skewFactor}
+            getCurrentAnswersPdf={getCurrentAnswersPdfBlob}
+            showToast={showToast}
+          />
+        )}
+      </main>
     </div>
   );
 };
